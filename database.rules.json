@@ -4,7 +4,29 @@
       "$code": {
         ".read": true,
         ".write": true,
-        ".validate": "$code.length === 4"
+        ".validate": "$code.length === 4",
+        "players": {
+          "$pid": {
+            ".validate": "newData.hasChild('name')"
+          }
+        }
+      }
+    },
+    "photos": {
+      "$code": {
+        ".read": true,
+        ".write": true,
+        "$pid": {
+          ".validate": "newData.isString() && newData.val().length < 60000 && newData.val().beginsWith('data:image/jpeg;base64,') && root.child('rooms').child($code).child('players').child($pid).exists()"
+        }
+      }
+    },
+    "roomIndex": {
+      ".read": "query.orderByValue == true && query.limitToFirst <= 50",
+      ".indexOn": ".value",
+      "$code": {
+        ".write": true,
+        ".validate": "$code.length === 4 && newData.isNumber()"
       }
     }
   }

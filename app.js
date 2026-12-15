@@ -86,6 +86,11 @@ let lastCardUid = null;
 let lastTurnPid = null;
 let modalKind = null;
 let distributeCtx = null;
+let photos = {}; // selfies da sala atual (só em memória)
+let unsubPhotos = null;
+let pendingPhoto = null; // selfie tirada na tela inicial, antes de entrar
+let lastTouch = 0;
+const STALE_MS = 12 * 3600e3; // sala sem atividade por 12h é considerada abandonada e apagada
 let ruleCtx = null;
 
 function normalize(s) {
@@ -151,14 +156,23 @@ function removePlayer(s, pid) {
 // Executa uma alteração atômica na sala. fn devolve false para cancelar, null para apagar a sala.
 async function act(fn) {
   if (!code) return false;
+  const c = code;
+  let deleted = false;
   try {
-    return await store.transact(code, (cur) => {
+    const ok = await store.transact(c, (cur) => {
       const s = normalize(cur);
       const r = fn(s);
+      deleted = r === null;
       if (r === false) return undefined;
       if (r === null) return null;
+      s.lastActive = Date.now();
       return s;
     });
+    if (ok && !deleted && Date.now() - lastTouch > 10 * 60e3) {
+      lastTouch = Date.now();
+      store.touch(c).catch(() => {});
+    }
+    return ok;
   } catch (e) {
     console.error(e);
     toast('⚠️ Erro de conexão. Tente de novo.');
@@ -181,6 +195,7 @@ async function init() {
   me = storage.getItem('sueca_pid');
   if (!me) storage.setItem('sueca_pid', (me = uid(10)));
 
+  sweepOldRooms();
   const sala = (new URLSearchParams(location.search).get('sala') || '').toUpperCase();
   if (sala) {
     const room = normalize(await store.get(sala));
@@ -188,6 +203,25 @@ async function init() {
     return renderHome(sala, room ? '' : 'Sala não encontrada.');
   }
   renderHome();
+}
+
+// Apaga salas abandonadas (sem atividade há mais de 12h) e as selfies delas.
+async function sweepOldRooms() {
+  try {
+    const cutoff = Date.now() - STALE_MS - 3600e3;
+    for (const c of await store.staleRooms(cutoff)) {
+      await store.transact(c, (cur) => ((cur.lastActive || cur.createdAt || 0) < cutoff ? null : undefined));
+      const still = await store.get(c);
+      if (still) await store.touch(c, still.lastActive || Date.now());
+      else await destroyRoomData(c);
+    }
+  } catch (e) {
+    console.warn('Limpeza de salas antigas não rodou:', e);
+  }
+}
+
+function destroyRoomData(c) {
+  return Promise.all([store.removePhotos(c), store.removeIndex(c)]);
 }
 
 function enterRoom(c) {
@@ -200,12 +234,26 @@ function enterRoom(c) {
   unsub && unsub();
   unsub = store.subscribe(c, onState);
   stopPresence = store.presence(c, me);
+  photos = {};
+  unsubPhotos && unsubPhotos();
+  unsubPhotos = store.subscribePhotos(c, (v) => {
+    photos = v || {};
+    if (state && code === c) render();
+  });
+  lastTouch = Date.now();
+  store.touch(c).catch(() => {});
+  if (pendingPhoto) {
+    store.setPhoto(c, me, pendingPhoto).catch(() => toast('Não deu para enviar a selfie.'));
+    pendingPhoto = null;
+  }
 }
 
 function leaveLocal() {
   unsub && unsub();
   stopPresence && stopPresence();
-  unsub = stopPresence = null;
+  unsubPhotos && unsubPhotos();
+  unsub = stopPresence = unsubPhotos = null;
+  photos = {};
   code = null;
   state = null;
   localStorage.removeItem('sueca_last');
@@ -218,7 +266,7 @@ function onState(v) {
   state = normalize(v);
   if (!state || !state.players[me]) {
     leaveLocal();
-    renderHome('', 'Você saiu da sala ou foi removido.');
+    renderHome('', state ? 'Você foi removido da sala.' : 'A sala foi fechada.');
     return;
   }
   handleEvents();
@@ -272,6 +320,7 @@ async function createRoom(name) {
       code: c,
       hostId: me,
       createdAt: Date.now(),
+      lastActive: Date.now(),
       status: 'lobby',
       settings: saved || { deckSize: 52, rules: DEFAULT_RULES },
       players: { [me]: newPlayer(name) },
@@ -457,7 +506,7 @@ function kick(pid) {
     const n = pname(pid, s);
     removePlayer(s, pid);
     addLog(s, `${n} foi removido da sala`, 'leave', { by: me });
-  });
+  }).then((ok) => ok && store.setPhoto(state.code, pid, null).catch(() => {}));
 }
 
 function makeHost(pid) {
@@ -469,16 +518,114 @@ function makeHost(pid) {
 }
 
 async function leaveRoom() {
+  const c = code;
   stopPresence && stopPresence();
   stopPresence = null;
+  let last = false;
   await act((s) => {
     const n = pname(me, s);
     removePlayer(s, me);
-    if (!s.order.length) return null; // última pessoa: apaga a sala
+    last = !s.order.length;
+    if (last) return null; // última pessoa: apaga a sala
     addLog(s, `${n} saiu da sala`, 'leave', { by: me });
   });
+  await (last ? destroyRoomData(c) : store.setPhoto(c, me, null)).catch(() => {});
   leaveLocal();
   renderHome();
+}
+
+// Host fecha a sala para todos: apaga a sala, as selfies e o índice.
+async function closeRoom() {
+  const c = code;
+  stopPresence && stopPresence();
+  stopPresence = null;
+  const ok = await act((s) => (s.hostId === me ? null : false));
+  if (!ok) {
+    stopPresence = store.presence(c, me);
+    return toast('Não deu para fechar a sala.');
+  }
+  await destroyRoomData(c).catch(() => {});
+  leaveLocal();
+  renderHome('', 'Sala fechada. A sala e as fotos foram apagadas.');
+}
+
+// ---------- Selfie ----------
+const isPhoto = (v) => typeof v === 'string' && /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(v);
+
+function avatar(pid, cls = 'avatar') {
+  const ph = photos[pid];
+  if (isPhoto(ph)) return `<img class="${cls} photo" src="${ph}" alt="" />`;
+  return `<span class="${cls}">${state?.players[pid]?.emoji || '🙂'}</span>`;
+}
+
+// Abre a câmera frontal (no celular) ou o seletor de arquivo e devolve uma foto pequena e quadrada.
+function pickSelfie() {
+  return new Promise((resolve) => {
+    const inp = document.createElement('input');
+    inp.type = 'file';
+    inp.accept = 'image/*';
+    inp.setAttribute('capture', 'user');
+    inp.hidden = true;
+    document.body.appendChild(inp);
+    inp.onchange = async () => {
+      const file = inp.files[0];
+      inp.remove();
+      if (!file) return resolve(null);
+      try {
+        resolve(await shrinkPhoto(file));
+      } catch {
+        toast('Não deu para usar essa foto.');
+        resolve(null);
+      }
+    };
+    inp.click();
+  });
+}
+
+async function shrinkPhoto(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((ok, err) => {
+      const i = new Image();
+      i.onload = () => ok(i);
+      i.onerror = err;
+      i.src = url;
+    });
+    const size = 192;
+    const w = img.naturalWidth;
+    const h = img.naturalHeight;
+    const m = Math.min(w, h);
+    const c = document.createElement('canvas');
+    c.width = c.height = size;
+    c.getContext('2d').drawImage(img, (w - m) / 2, (h - m) / 2, m, m, 0, 0, size, size);
+    return c.toDataURL('image/jpeg', 0.75);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function selfieRowHTML() {
+  return `<div class="selfie-row">
+    <button class="selfie-btn" data-act="home-selfie" aria-label="Tirar selfie">${pendingPhoto ? `<img src="${pendingPhoto}" alt="" />` : '📷'}</button>
+    <div class="grow small">${
+      pendingPhoto
+        ? '<b>Selfie pronta!</b> Vai ser seu avatar nesta sala e é apagada quando a sala fechar.'
+        : '<b>Tirar selfie</b> (opcional): vira seu avatar e é apagada quando a sala fechar.'
+    }</div>
+    ${pendingPhoto ? '<button class="btn small ghost" data-act="home-selfie-clear" aria-label="Remover selfie">✕</button>' : ''}
+  </div>`;
+}
+
+function openAvatarMenu() {
+  const has = isPhoto(photos[me]);
+  openSheet('avatar', `
+    <div class="center">${avatar(me, 'avatar xl')}</div>
+    <h2 class="center">Seu avatar</h2>
+    <p class="muted center small">A selfie fica só nesta sala e é apagada quando a sala fechar.</p>
+    <button class="btn primary block" data-act="selfie">📷 ${has ? 'Tirar outra selfie' : 'Tirar selfie'}</button>
+    ${has ? '<button class="btn block" data-act="selfie-remove">🗑️ Remover foto</button>' : ''}
+    <button class="btn block" data-act="emoji">🔄 Trocar emoji${has ? ' (aparece sem foto)' : ''}</button>
+    <button class="btn ghost block" data-act="close">Fechar</button>`);
 }
 
 function saveSettings(settings) {
@@ -531,6 +678,7 @@ function renderHome(prefill = '', msg = '') {
     <div class="panel">
       <label for="name">Seu nome</label>
       <input id="name" maxlength="16" autocomplete="nickname" placeholder="Como te chamam?" value="${esc(name)}" />
+      ${selfieRowHTML()}
       ${
         prefill
           ? `<button class="btn primary block mt" data-act="join">Entrar na sala ${esc(prefill)}</button>
@@ -586,7 +734,7 @@ function renderLobby() {
       ${s.order.map((pid) => {
         const p = s.players[pid];
         return `<div class="player-row">
-          <button class="avatar" ${pid === me ? 'data-act="emoji"' : 'disabled'}>${p.emoji}</button>
+          ${pid === me ? `<button class="avatar-btn" data-act="avatar-menu" aria-label="Mudar avatar">${avatar(pid)}<span class="cam">📷</span></button>` : avatar(pid)}
           <div class="grow">${esc(p.name)}${pid === me ? ' <span class="muted">(você)</span>' : ''}${pid === s.hostId ? ' 👑' : ''}</div>
           ${p.online === false ? '<span class="tag">offline</span>' : ''}
         </div>`;
@@ -601,7 +749,8 @@ function renderLobby() {
     <div class="bottom-bar">
       ${
         isHost
-          ? `<button class="btn primary block" data-act="start" ${enough ? '' : 'disabled'}>${enough ? 'Começar a brincadeira' : `Aguardando jogadores (mín. ${MIN_PLAYERS})`}</button>`
+          ? `<button class="btn primary block" data-act="start" ${enough ? '' : 'disabled'}>${enough ? 'Começar a brincadeira' : `Aguardando jogadores (mín. ${MIN_PLAYERS})`}</button>
+             <button class="btn ghost block" data-act="close-room">🗑️ Fechar sala</button>`
           : `<div class="waiting">Aguardando ${esc(pname(s.hostId))} começar…</div>`
       }
     </div>
@@ -626,7 +775,7 @@ function playerChip(pid, tp) {
   const p = state.players[pid];
   const kept = Object.keys(state.hands[pid] || {}).length;
   return `<div class="pchip ${pid === tp ? 'turn' : ''} ${pid === me ? 'me' : ''} ${p.online === false ? 'off' : ''}">
-    <div class="pav">${p.emoji}</div>
+    <div class="pav">${avatar(pid, 'avatar sm')}</div>
     <div class="pname">${esc(p.name)}${pid === state.hostId ? ' 👑' : ''}</div>
     <div class="pstats">🥃 ${p.taken || 0}${kept ? ` · 🃏 ${kept}` : ''}</div>
   </div>`;
@@ -710,11 +859,11 @@ function renderEnded() {
       <div class="rank-head"><span></span><span>🥃 bebeu</span><span>🎯 mandou</span><span>🂠 tirou</span></div>
       ${ranking.map((pid, i) => {
         const p = s.players[pid];
-        return `<div class="rank-row"><span>${medal[i] || ''} ${p.emoji} ${esc(p.name)}</span><b>${p.taken || 0}</b><span>${p.given || 0}</span><span>${p.drawn || 0}</span></div>`;
+        return `<div class="rank-row"><span>${medal[i] || ''} ${avatar(pid, 'avatar xs')} ${esc(p.name)}</span><b>${p.taken || 0}</b><span>${p.given || 0}</span><span>${p.drawn || 0}</span></div>`;
       }).join('')}
     </section>
     <div class="bottom-bar">
-      ${isHost ? '<button class="btn primary block" data-act="lobby">Nova rodada</button>' : `<div class="waiting">Aguardando ${esc(pname(s.hostId))} começar outra rodada…</div>`}
+      ${isHost ? '<button class="btn primary block" data-act="lobby">Nova rodada</button><button class="btn ghost block" data-act="close-room">🗑️ Fechar sala e apagar fotos</button>' : `<div class="waiting">Aguardando ${esc(pname(s.hostId))} começar outra rodada…</div>`}
       <button class="btn ghost block" data-act="leave">Sair da sala</button>
     </div>
   </div>`;
@@ -747,12 +896,14 @@ function openMenu() {
       <button data-act="show-rules">📜 Ver regras</button>
       <button data-act="show-log">🕑 Histórico</button>
       <button data-act="share">🔗 Convidar pessoas</button>
+      <button data-act="avatar-menu">📷 Meu avatar / selfie</button>
       ${
         isHost
           ? `<div class="menu-sep">Host</div>
              <button data-act="skip">⏭️ Pular a vez de ${esc(pname(tp))}</button>
              <button data-act="players">👥 Gerenciar jogadores</button>
-             <button data-act="end" class="danger">🏁 Encerrar a brincadeira</button>`
+             <button data-act="end" class="danger">🏁 Encerrar a brincadeira</button>
+             <button data-act="close-room" class="danger">🗑️ Fechar a sala (apaga tudo)</button>`
           : ''
       }
       <div class="menu-sep"></div>
@@ -783,7 +934,7 @@ function openPlayers() {
   openSheet('players', `<h2>Jogadores</h2>
     <div class="scroll">${s.order.map((pid) => {
       const p = s.players[pid];
-      return `<div class="player-row"><span class="avatar">${p.emoji}</span><div class="grow">${esc(p.name)}${pid === s.hostId ? ' 👑' : ''}${p.online === false ? ' <span class="tag">offline</span>' : ''}</div>
+      return `<div class="player-row">${avatar(pid)}<div class="grow">${esc(p.name)}${pid === s.hostId ? ' 👑' : ''}${p.online === false ? ' <span class="tag">offline</span>' : ''}</div>
         ${pid !== me ? `<button class="btn small ghost" data-act="make-host" data-p="${pid}">👑</button><button class="btn small danger" data-act="kick" data-p="${pid}">Remover</button>` : ''}</div>`;
     }).join('')}</div>
     <button class="btn ghost block" data-act="close">Fechar</button>`);
@@ -836,7 +987,7 @@ function renderDistribute() {
       const p = state.players[pid];
       const n = c.alloc[pid] || 0;
       return `<div class="dist-row ${n ? 'on' : ''}">
-        <button class="dist-name" data-act="dist-plus" data-p="${pid}" ${left ? '' : 'disabled'}>${p.emoji} ${esc(p.name)}${pid === me ? ' <span class="muted">(você)</span>' : ''}</button>
+        <button class="dist-name" data-act="dist-plus" data-p="${pid}" ${left ? '' : 'disabled'}>${avatar(pid, 'avatar xs')} ${esc(p.name)}${pid === me ? ' <span class="muted">(você)</span>' : ''}</button>
         <div class="stepper">
           <button data-act="dist-minus" data-p="${pid}" ${n ? '' : 'disabled'} aria-label="menos">−</button>
           <b>${n}</b>
@@ -944,7 +1095,43 @@ const handlers = {
     renderHome();
   },
   share,
-  emoji: cyclEmoji,
+  emoji() {
+    cyclEmoji();
+    if (modalKind === 'avatar') setTimeout(openAvatarMenu, 400);
+  },
+  'avatar-menu': () => openAvatarMenu(),
+  async selfie() {
+    const c = code;
+    const d = await pickSelfie();
+    if (!d || code !== c) return;
+    try {
+      await store.setPhoto(c, me, d);
+      toast('📷 Foto atualizada');
+    } catch {
+      toast('Não deu para enviar a foto.');
+    }
+    if (modalKind === 'avatar') openAvatarMenu();
+  },
+  async 'selfie-remove'() {
+    await store.setPhoto(code, me, null).catch(() => {});
+    closeModal();
+    toast('Foto removida');
+  },
+  async 'home-selfie'() {
+    const d = await pickSelfie();
+    if (d) pendingPhoto = d;
+    document.querySelector('.selfie-row').outerHTML = selfieRowHTML();
+  },
+  'home-selfie-clear'() {
+    pendingPhoto = null;
+    document.querySelector('.selfie-row').outerHTML = selfieRowHTML();
+  },
+  'close-room'() {
+    if (confirm('Fechar a sala para todo mundo? A sala e todas as fotos serão apagadas.')) {
+      closeModal();
+      closeRoom();
+    }
+  },
   start: startGame,
   draw: drawCard,
   config: () => openConfig(),

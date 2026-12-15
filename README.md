@@ -31,6 +31,11 @@ Não tem build, npm nem framework: são só arquivos estáticos.
   - tipo: *só mostrar a regra* ou *quem tirou distribui N shots*. A pessoa escolhe no celular quem bebe, e o escolhido recebe um aviso na tela;
   - **"Fica na mão de quem tirou"**: a carta vai para a mão da pessoa e só tem efeito quando ela **usar/descartar** (ex.: 6 = ida ao banheiro). Se a carta for de distribuir shots, a distribuição acontece no momento do uso.
   - **"Carta regra"**: quem tira escreve uma regra. Ela aparece como **regra ativa** no topo da tela de todos e acaba sozinha quando chega de novo a vez de quem criou. Também dá para configurar quantas voltas ela dura. O host, ou quem criou a regra, pode encerrá-la antes no ✕. Vem marcada no 8.
+- **Selfie como avatar** (opcional): dá para tirar na tela inicial, antes de entrar, ou depois, tocando no próprio avatar ou em ☰ › "Meu avatar". A foto é reduzida para 192×192 e fica guardada só enquanto a sala existir. Ela é apagada quando:
+  - o jogador sai da sala ou é removido;
+  - o host toca em **Fechar sala** (apaga a sala e todas as fotos);
+  - o último jogador sai;
+  - a sala fica 12 horas sem nenhuma jogada. A limpeza roda quando alguém abre o jogo.
 - Cada um tira a carta na sua vez, e todos veem a carta e a regra ao mesmo tempo.
 - O host pode **pular a vez**, **remover jogadores**, **passar o comando** e **encerrar a brincadeira** quando quiser, pelo menu ☰.
 - No fim aparece o placar de quem mais bebeu, quem mais mandou e quem tirou mais cartas. "Nova rodada" volta para a sala mantendo jogadores e regras.
