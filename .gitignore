@@ -1,0 +1,5 @@
+.claude/
+.firebase/
+.vercel/
+node_modules/
+*.log
